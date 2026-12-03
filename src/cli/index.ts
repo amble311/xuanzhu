@@ -201,13 +201,16 @@ async function main(): Promise<void> {
       }
       // 只启动后台，不进入界面：`xzh btc start`（实盘）/ `xzh btc moni start`（模拟盘）
       if (sub === "start") {
+        // `--paper` 以前被静默忽略：`xzh btc start --paper` 起的是**实盘**后端，
+        // 用户以为在起模拟盘。既然 stop / restart 都认 `--paper`，start 也认。
+        const paper = args.includes("--paper");
         // 内部标记：detached 出来的常驻进程才跑前台循环（见 src/btc/daemon.ts）
         if (args.includes("--foreground")) {
           const { runBtcBackend } = await import("../btc/daemon-main");
-          await runBtcBackend({ role: "live" });
+          await runBtcBackend({ role: paper ? "paper" : "live" });
           return;
         }
-        await startBtcService("live");
+        await startBtcService(paper ? "paper" : "live");
         return;
       }
       if (sub === "stop") {
@@ -466,6 +469,9 @@ async function startChat(
   intentOverride?: boolean,
   mode?: AgentMode,
 ): Promise<void> {
+  // 启动目录只在这里取一次：`mode` 非空时 `cwd` 是模式数据目录（`~/.xzh_a` 等），
+  // 而 `/xzh` 要回的是用户真正启动 xzh 的地方。
+  const launchCwd = process.cwd();
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
     process.stdout.write(
       `${ansi.red}玄猪需要交互式终端（TTY）。${ansi.reset}\n` +
@@ -605,8 +611,9 @@ async function startChat(
   const app = new TuiApp({
     provider,
     config,
-    cwd: cwd ?? process.cwd(),
+    cwd: cwd ?? launchCwd,
     mode,
+    returnCwd: mode ? launchCwd : undefined,
     providerLabel: meta?.label ?? active.provider,
     model: active.model,
     activeModel: active,
@@ -726,9 +733,9 @@ ${ansi.bold}用法${ansi.reset}（按英文字母排序）
   ${ansi.green}xzh gateway${ansi.reset}             启动常驻 gateway（stop / restart / status / autostart）
   ${ansi.green}xzh gateway weixin login${ansi.reset}  扫码登录个人微信（iLink Bot）；login / logout / 不带参数看状态
   ${ansi.green}xzh help${ansi.reset}                显示本帮助（同 --help）
-  ${ansi.green}xzh init${ansi.reset}                搭建 AGENTS.md 与 docs/ 初始框架（确定性，不调用模型）
+  ${ansi.green}xzh init${ansi.reset}                生成 AGENTS.md 与 docs/ 目录摘要（已存在则确认后整体重建）
   ${ansi.green}xzh init --dry-run${ansi.reset}      只预览将生成的内容，不写文件
-  ${ansi.green}xzh init --force${ansi.reset}        整体覆盖已有规范文件（覆盖前备份）
+  ${ansi.green}xzh init --force${ansi.reset}        不询问确认，直接整体重建（先备份）
   ${ansi.green}xzh model${ansi.reset}               交互式管理多模型（新增 / 删除 / 查看全部）
   ${ansi.green}xzh model add <provider> <model> [上下文窗口] [on|off]${ansi.reset}
                            新增模型（末尾 on/off = 是否支持图片输入）

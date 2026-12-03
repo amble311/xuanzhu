@@ -11,6 +11,20 @@ afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * 轮询等到条件成立。
+ *
+ * 这些用例跑真实定时器；全量测试并发执行时，固定 `sleep(150)` 偶尔不够
+ * （补发 3 条要 3 个 tick + 3 次落盘），会随机红一次。等到「该发生的发生了」再断言。
+ */
+async function waitFor(check: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
+    if (check()) return;
+    await sleep(20);
+  }
+}
+
 /** 测试里把块间隔压到 1ms，其余能力沿用真实微信 */
 const caps: ChannelCapabilities = { ...WEIXIN_CAPABILITIES, chunkDelayMs: 1 };
 const PEER = "wxid_test_peer";
@@ -158,7 +172,8 @@ describe("微信出站漏斗", () => {
     // 用户在微信里发来一条消息 → 窗口刷新 → 解除退避并补发
     healthy = true;
     queue.markInbound(PEER);
-    await sleep(150);
+    expect(queue.blocked).toBe(false);
+    await waitFor(() => readOutbox(home).length === 0);
     queue.stop();
     expect(queue.blocked).toBe(false);
     expect(blocked).toBeNull();

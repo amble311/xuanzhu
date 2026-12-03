@@ -36,7 +36,7 @@ export function commandHelpLines(): string[] {
     `  /help          显示本帮助`,
     `  /image         把系统剪贴板里的图片加为本轮附件（同 Ctrl+V；别名 /paste）`,
     `  /info          输出右侧面板的详细信息（btc / btc moni / a 模式）`,
-    `  /init [--dry-run|--force]  扫描并搭建 AGENTS.md/docs 框架，再用模型完善（写入前确认）`,
+    `  /init [--dry-run|--force]  扫描并生成 AGENTS.md 与 docs/ 目录摘要（已有则确认后整体重建）`,
     `  /intent [on|off] 切换意图分析（on：每条消息先做意图分析再处理，写入配置）`,
     `  /jobs [id|kill <id>]  查看后台任务与输出（长命令会自动转后台，结束时通知）`,
     `  /memory        查看项目记忆；/memory show [global] 查看全文；/memory global 状态；/memory clear [global] 清空（需确认）`,

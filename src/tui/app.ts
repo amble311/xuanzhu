@@ -73,12 +73,7 @@ import {
   type ScheduleEntry,
 } from "../btc/schedule";
 import { describeJob, readFileTail, type BackgroundJob } from "../tools/jobs";
-import { applyInit, planInit, summarizePlan } from "../init";
-import {
-  generateAgentsRewrite,
-  writeAgentsFile,
-  writeDocsFiles,
-} from "../init/agents-rewrite";
+import { applyInit, planHasChanges, planInit, summarizePlan } from "../init";
 import {
   appendSessionMessages,
   listSessions,
@@ -228,6 +223,14 @@ export interface TuiAppOptions {
    * 模型配置、会话、记忆等仍沿用同一套全局设置，退出模式即恢复。
    */
   mode?: AgentMode;
+  /**
+   * 启动时就处于专用模式（`xzh a` / `xzh btc`）时，`/xzh` 要回去的目录。
+   *
+   * 此时 `cwd` 已被换成模式数据目录（`~/.xzh_a` / `~/.xzh_btc`），
+   * 必须单独记住 shell 的启动目录，否则 `/xzh` 只退出模式、目录仍停在模式目录。
+   * 缺省用 `process.cwd()`。
+   */
+  returnCwd?: string;
   providerLabel: string;
   model: string;
   /** 启动时选中的模型条目，交由 Agent 在调用失败时沿列表回退 */
@@ -550,6 +553,9 @@ export class TuiApp {
     this.options = options;
     this.cwd = options.cwd;
     this.mode = options.mode;
+    // `xzh a` / `xzh btc` 启动时 cwd 已经是模式数据目录（如 `~/.xzh_a`），
+    // 不能拿它当「进入模式前的目录」—— 否则 `/xzh` 会停在模式目录里当普通模式用。
+    if (options.mode) this.modeReturnCwd = options.returnCwd ?? process.cwd();
     this.autoApprove = options.autoApprove;
     // 从配置读取初始鼠标行为，避免每次启动都要 /mouse 切换
     this.mouseCapture = options.config.mouseCapture === true;
@@ -3252,10 +3258,11 @@ export class TuiApp {
   }
 
   /**
-   * /init —— 项目开发规范（AGENTS.md + docs/）。
+   * /init —— 项目开发规范（AGENTS.md + docs/ 目录摘要）。
    *
-   * 只做扫描与「补齐缺失小节」：已有文件不会被覆盖，`--force` 才整体覆盖（覆盖前备份）。
-   * 写入前必须确认；已有需要覆盖的文件时确认框默认停在「拒绝」。
+   * 首次初始化（AGENTS.md 与 docs/ 都不存在）直接创建；已存在时必须确认，
+   * 确认后**整体重建**（旧 docs/ 先备份为 docs.bak-<时间戳>/）。
+   * 只按扫描事实生成，不调用模型 —— 结果确定、可复现。
    */
   private async handleInitCommand(arg: string): Promise<void> {
     const flags = new Set(arg.split(/\s+/).filter(Boolean));
@@ -3273,30 +3280,22 @@ export class TuiApp {
 
     const dryRun = flags.has("--dry-run") || flags.has("-n");
     const force = flags.has("--force") || flags.has("-f");
-    const plan = planInit(this.cwd, { force });
+    const plan = planInit(this.cwd);
 
     const colorize = (line: string): string => {
-      if (line.startsWith("+")) return `${ansi.green}${line}${ansi.reset}`;
-      if (line.startsWith("~")) return `${ansi.cyan}${line}${ansi.reset}`;
-      if (line.startsWith("!")) return `${ansi.brightYellow}${line}${ansi.reset}`;
-      if (line.startsWith("·")) return `${ansi.gray}${line}${ansi.reset}`;
+      const trimmed = line.trimStart();
+      if (trimmed.startsWith("+")) return `${ansi.green}${line}${ansi.reset}`;
+      if (trimmed.startsWith("!")) return `${ansi.brightYellow}${line}${ansi.reset}`;
+      if (trimmed.startsWith("- ")) return `${ansi.red}${line}${ansi.reset}`;
+      if (trimmed.startsWith("·")) return `${ansi.gray}${line}${ansi.reset}`;
       return `${ansi.gray}${line}${ansi.reset}`;
     };
     for (const line of summarizePlan(plan)) {
       this.lines.push(colorize(line));
     }
 
-    if (plan.files.every((file) => file.action === "skip")) {
-      if (dryRun) {
-        this.lines.push(
-          `${ansi.gray}项目规范框架已是最新，未修改任何文件。${ansi.reset}`,
-        );
-        return;
-      }
-      this.lines.push(
-        `${ansi.gray}框架已存在，继续用模型完善 AGENTS.md 与 docs/…${ansi.reset}`,
-      );
-      await this.refineProjectFramework();
+    if (!planHasChanges(plan)) {
+      this.lines.push(`${ansi.gray}项目规范已是最新，未修改任何文件。${ansi.reset}`);
       return;
     }
 
@@ -3307,151 +3306,48 @@ export class TuiApp {
       return;
     }
 
-    const destructive = plan.files.some((file) => file.action === "overwrite");
-    const changed = plan.files.filter((file) => file.action !== "skip");
-    const approved = await this.requestConfirm(
-      {
-        tool: "init",
-        title: "写入项目规范？",
-        detail:
-          `目录：${this.cwd}\n` +
-          `将写入 ${changed.length} 个文件：\n` +
-          changed.map((file) => `  ${file.relPath}`).join("\n") +
-          `\n\n已有文件只会补充缺失小节，不会覆盖原内容` +
-          (destructive
-            ? "；`--force` 会整体覆盖，覆盖前自动备份。"
-            : "。"),
-        danger: destructive,
-      },
-      // 只有新建 / 补充时默认「允许」；涉及覆盖时默认「拒绝」
-      !destructive,
-    );
-    if (!approved) {
-      this.lines.push(`${ansi.gray}已取消，未修改任何文件。${ansi.reset}`);
-      return;
+    // 首次初始化：没有可丢的内容，直接创建；已存在则必须确认后整体替换。
+    if (plan.mode === "replace" && !force) {
+      const created = plan.files.filter((file) => file.action === "create").length;
+      const replaced = plan.files.filter((file) => file.action === "replace").length;
+      const approved = await this.requestConfirm(
+        {
+          tool: "init",
+          title: "整体替换项目规范？",
+          detail:
+            `目录：${this.cwd}\n` +
+            `将重建 AGENTS.md 与 docs/（新建 ${created} · 替换 ${replaced}` +
+            `${plan.stale.length > 0 ? ` · 移除旧文件 ${plan.stale.length}` : ""}）\n` +
+            "旧 docs/ 会备份为 docs.bak-<时间戳>/，旧 AGENTS.md 备份为 AGENTS.md.bak-<时间戳>。",
+          danger: true,
+        },
+        false,
+      );
+      if (!approved) {
+        this.lines.push(`${ansi.gray}已取消，未修改任何文件。${ansi.reset}`);
+        return;
+      }
     }
 
     try {
       const result = applyInit(plan);
-      for (const item of result.written) {
-        const verb =
-          item.action === "create"
-            ? "已新建"
-            : item.action === "append"
-              ? "已补充"
-              : "已覆盖";
-        this.lines.push(`${ansi.green}✓ ${verb} ${item.relPath}${ansi.reset}`);
-      }
+      const created = result.written.filter((item) => item.action === "create").length;
+      const replaced = result.written.filter((item) => item.action === "replace").length;
+      this.lines.push(
+        `${ansi.green}✓ 已写入 ${result.written.length} 个文件（新建 ${created} · 替换 ${replaced}）` +
+          `${result.removed > 0 ? `，移除旧文档 ${result.removed} 个` : ""}${ansi.reset}`,
+      );
       for (const backup of result.backups) {
         this.lines.push(`${ansi.gray}  备份：${backup}${ansi.reset}`);
       }
-      this.lines.push(
-        `${ansi.gray}  框架已写入，继续用模型完善 AGENTS.md 与 docs/…${ansi.reset}`,
-      );
-      await this.refineProjectFramework();
-    } catch (err) {
-      this.lines.push(
-        `${ansi.red}✗ 写入失败：${err instanceof Error ? err.message : String(err)}${ansi.reset}`,
-      );
-    }
-  }
-
-  /**
-   * /init 的模型完善阶段：在确定性框架写好后，用当前模型整理
-   * AGENTS.md 与 docs/。会先展示预览并二次确认。
-   */
-  private async refineProjectFramework(): Promise<void> {
-    if (this.busy) {
-      this.lines.push(`${ansi.gray}当前正忙，完成后再试 /init。${ansi.reset}`);
-      return;
-    }
-    this.busy = true;
-    this.statusText = "完善项目框架";
-    this.statusDetail = "";
-    this.startBusyProgress();
-    this.abortController = new AbortController();
-    this.scheduleRender();
-
-    try {
-      const draft = await generateAgentsRewrite(
-        this.cwd,
-        this.options.config,
-        this.agent.getActiveModel(),
-        this.abortController.signal,
-      );
-      this.lines.push(
-        `${ansi.bold}模型完善 AGENTS.md / docs${ansi.reset} ` +
-          `${ansi.gray}（${draft.facts.fileCount} 个文件 · ${draft.facts.directories.length} 个顶层目录）${ansi.reset}`,
-      );
-      if (draft.scaffold.length > 0) {
-        this.lines.push(
-          `${ansi.gray}补齐 docs 初始文件：${draft.scaffold.map((doc) => doc.path).join("、")}${ansi.reset}`,
-        );
-      }
-      if (draft.docs.length > 0) {
-        this.lines.push(
-          `${ansi.gray}同步 docs：${draft.docs.map((doc) => doc.path).join("、")}${ansi.reset}`,
-        );
-      }
-      const preview = draft.content.split("\n").slice(0, 40);
-      for (const line of preview) this.lines.push(`${ansi.gray}${line}${ansi.reset}`);
-      if (draft.content.split("\n").length > preview.length) {
-        this.lines.push(`${ansi.gray}…（预览已截断）${ansi.reset}`);
-      }
-
-      const approved = await this.requestConfirm(
-        {
-          tool: "init",
-          title: "用模型完善项目框架？",
-          detail:
-            `将更新：${draft.targetPath}\n` +
-            (draft.scaffold.length > 0
-              ? `补齐 docs：${draft.scaffold.map((doc) => doc.path).join("、")}\n`
-              : "") +
-            (draft.docs.length > 0
-              ? `模型更新 docs：${draft.docs.map((doc) => doc.path).join("、")}\n`
-              : "") +
-            `\n${draft.content.slice(0, 1_500)}` +
-            (draft.content.length > 1_500 ? "\n…" : ""),
-          danger: draft.scaffold.length > 0 || draft.docs.length > 0,
-        },
-        true,
-      );
-      if (!approved) {
-        this.lines.push(`${ansi.gray}已取消模型完善，保留初始框架。${ansi.reset}`);
-        return;
-      }
-
-      const scaffoldResult = writeDocsFiles(this.cwd, draft.scaffold);
-      const docsResult = writeDocsFiles(this.cwd, draft.docs);
-      const result = writeAgentsFile(this.cwd, draft.content);
       this.agent.reloadSystemPrompt();
-      for (const item of [...scaffoldResult, ...docsResult]) {
-        this.lines.push(`${ansi.green}✓ 已写入 ${item.target}${ansi.reset}`);
-        if (item.backup) {
-          this.lines.push(`${ansi.gray}  备份：${item.backup}${ansi.reset}`);
-        }
-      }
-      this.lines.push(`${ansi.green}✓ 已写入 ${result.target}${ansi.reset}`);
-      if (result.backup) {
-        this.lines.push(`${ansi.gray}  备份：${result.backup}${ansi.reset}`);
-      }
       this.lines.push(
         `${ansi.gray}  系统提示词已刷新，下一轮将使用新的 AGENTS.md。${ansi.reset}`,
       );
     } catch (err) {
       this.lines.push(
-        `${ansi.red}✗ 模型完善项目框架失败：${
-          err instanceof Error ? err.message : String(err)
-        }${ansi.reset}`,
+        `${ansi.red}✗ 写入失败：${err instanceof Error ? err.message : String(err)}${ansi.reset}`,
       );
-      this.lines.push(`${ansi.gray}  初始框架已保留，可稍后再次执行 /init。${ansi.reset}`);
-    } finally {
-      this.stopBusyProgress();
-      this.busy = false;
-      this.abortController = undefined;
-      this.statusText = "就绪";
-      this.scheduleRender();
     }
   }
 
@@ -4236,6 +4132,14 @@ export class TuiApp {
       this.lines.push(
         `${ansi.gray}当前已是 xzh 普通模式（${this.cwd}）${ansi.reset}`,
       );
+      // 曾经 `xzh a` 启动过再 `/xzh` 会留在 `~/.xzh_a`（见 modeReturnCwd 的修复）：
+      // 已经停在这种数据目录里时给条出路，别让用户以为回到了项目。
+      const modeHomes = [getAShareHome(), getBtcHome()].map((dir) => path.resolve(dir));
+      if (modeHomes.includes(path.resolve(this.cwd))) {
+        this.lines.push(
+          `${ansi.gray}  这是模式数据目录，不是项目目录；可用 /switch <目录> 换回项目。${ansi.reset}`,
+        );
+      }
       this.scheduleRender();
       return;
     }

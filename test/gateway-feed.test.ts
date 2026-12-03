@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { appendInspectEvent } from "../src/btc/inspect-stream";
+import { appendInspectEvent, inspectStreamPath } from "../src/btc/inspect-stream";
 import { appendAInspectEvent } from "../src/a/inspect-stream";
 import {
   composeAStreamText,
@@ -501,6 +501,41 @@ describe("转发循环", () => {
       expect(sent[0]).toContain("模拟盘结论");
       expect(sent[1]).toMatch(/^\[BTC 实盘巡检\]/);
       expect(sent[1]).toContain("实盘结论");
+    } finally {
+      if (savedRole === undefined) delete process.env.XZH_BTC_ROLE;
+      else process.env.XZH_BTC_ROLE = savedRole;
+    }
+  });
+
+  it("事件没有 role 时标题中性化为「BTC 巡检」，不猜成实盘", async () => {
+    // 2026-11-26 实况：实盘没在跑，模拟盘后端是旧版本（事件没有 role），
+    // 旧逻辑退回进程 env 默认 "live"，把模拟盘的一轮标成「BTC 实盘巡检」。
+    await runFeedTick({ offsetsFile, send: async () => true }); // 初始化偏移
+    const savedRole = process.env.XZH_BTC_ROLE;
+    delete process.env.XZH_BTC_ROLE; // 进程也没有角色信息
+    try {
+      // 旧版后端写的行：没有 `role` 字段（`appendInspectEvent` 会自动补，所以直接写原文）
+      const raw = [
+        { ts: "2026-11-26T09:32:30.000Z", round: "r-old", kind: "text", text: "旧后端的结论" },
+        {
+          ts: "2026-11-26T09:33:20.000Z",
+          round: "r-old",
+          kind: "round-end",
+          text: "旧后端的结论",
+        },
+      ];
+      fs.appendFileSync(
+        inspectStreamPath(btcHome),
+        raw.map((event) => `${JSON.stringify(event)}\n`).join(""),
+        "utf8",
+      );
+      const sent: string[] = [];
+      await runFeedTick({ offsetsFile, send: async (text) => (sent.push(text), true) });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatch(/^\[BTC 巡检\]\n/);
+      expect(sent[0]).not.toContain("实盘");
+      expect(sent[0]).not.toContain("模拟盘");
+      expect(sent[0]).toContain("旧后端的结论");
     } finally {
       if (savedRole === undefined) delete process.env.XZH_BTC_ROLE;
       else process.env.XZH_BTC_ROLE = savedRole;

@@ -340,6 +340,21 @@ export function formatRoundPush(
   return singleBubble(title, body);
 }
 
+/**
+ * 一轮 btc 巡检的标题。
+ *
+ * 实盘与模拟盘**共用** `inspect-stream.log`，两个后端可能同时在跑，所以角色只能取
+ * 该轮事件上的 `role`。拿不到 role（旧版后端写的事件）就用中性标题「BTC 巡检」，
+ * **不要**退回进程 env 猜 —— 2026-11-26 17:33 就是这样把模拟盘的一轮标成
+ * 「BTC 实盘巡检」，用户以为没在跑的实盘自己在巡检。
+ */
+export function btcRoundLabel(block: RoundBlock): string {
+  const role = block.events.find((event) => event.role)?.role;
+  if (role === "paper") return "BTC 模拟盘巡检";
+  if (role === "live") return "BTC 实盘巡检";
+  return "BTC 巡检";
+}
+
 export interface AActionEntry {
   kind?: string;
   code?: string;
@@ -464,16 +479,14 @@ export async function runFeedTick(deps: FeedTickDeps): Promise<void> {
   let failed = false;
 
   {
-    // 只转发「当前激活角色」的后端流：inspect-stream 是按 home 一份，
-    // live / paper 同时各推一份会重复。
-    const role: "live" | "paper" = process.env.XZH_BTC_ROLE === "paper" ? "paper" : "live";
+    // inspect-stream 是 live / paper **共用**的一份（两个后端可能同时在跑），
+    // 所以标题只能按「这一轮事件自己的 role」取，不能跟着进程 env 走。
     const key = "btc";
-    const label = role === "paper" ? "BTC 模拟盘巡检" : "BTC 实盘巡检";
     if (!(key in offsets)) {
       // 首次接入：从当前末尾开始，不回放历史
       updates[key] = currentInspectOffset(getBtcHome());
       updates[BTC_BATCH_KEY] = 0;
-      deps.log?.(`巡检转发：${label} 首次接入，从当前末尾开始（不回放历史）`);
+      deps.log?.("巡检转发：BTC 巡检 首次接入，从当前末尾开始（不回放历史）");
     } else {
       const { items } = readInspectEventItems(offsets[key], getBtcHome());
       const blocks = groupInspectRounds(items);
@@ -486,20 +499,15 @@ export async function runFeedTick(deps: FeedTickDeps): Promise<void> {
       /** 本轮 tick 实际入队了几轮 / 几条气泡（日志用：没有这条，用户问「微信怎么没收到」时无从查起） */
       let rounds = 0;
       let bubbles = 0;
+      /** 这一 tick 里「没有 role 标记」的轮次数（旧版后端写的；标题只能中性化） */
+      let unlabeled = 0;
       for (let index = 0; index < blocks.length; index += 1) {
         const block = blocks[index];
         // 还在进行的轮次先不推：模型是分段输出结论的，读到一半就推会让同一轮
         // 变成好几条「巡检」消息（每段还各自重新编号）。等它 round-end 再整轮推一次。
         if (!isRoundFinished(block, blocks[index + 1])) break;
-        // 实盘与模拟盘写同一个过程流：标题按**该轮自己的角色**取，
-        // 不能跟着网关进程的 env 走（两个后端可能同时在跑，env 只有一个值）
-        const roundLabel =
-          block.events.find((event) => event.role)?.role === "paper"
-            ? "BTC 模拟盘巡检"
-            : block.events.some((event) => event.role === "live")
-              ? "BTC 实盘巡检"
-              : label;
-        const messages = formatRoundPush(roundLabel, block);
+        if (!block.events.some((event) => event.role)) unlabeled += 1;
+        const messages = formatRoundPush(btcRoundLabel(block), block);
         // 只有「紧接上次未送达位置」的那一轮要跳过已送达的气泡，后面的轮次从头推
         batch = index === 0 ? Math.min(resume, messages.length) : 0;
         const from = batch;
@@ -517,7 +525,14 @@ export async function runFeedTick(deps: FeedTickDeps): Promise<void> {
         batch = 0;
       }
       if (rounds > 0) {
-        deps.log?.(`巡检转发：${label} ${rounds} 轮 / ${bubbles} 条已入队`);
+        deps.log?.(`巡检转发：BTC 巡检 ${rounds} 轮 / ${bubbles} 条已入队`);
+      }
+      if (unlabeled > 0) {
+        // 旧版后端不写 role：不能猜成实盘，只能写中性标题，并提示重启后端
+        deps.log?.(
+          `巡检转发：${unlabeled} 轮没有 role 标记（btc 后端是旧版本），标题写「BTC 巡检」；` +
+            "重启后端（xzh btc moni stop && xzh btc moni）后即可区分实盘 / 模拟盘",
+        );
       }
       // 失败也要落进度：已完整送达的轮次推进偏移，当前轮记住已发到第几条 ——
       // 否则下一个 tick 会把已经送达的气泡全部重发，用户看到重复内容。

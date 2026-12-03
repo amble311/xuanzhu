@@ -5,8 +5,8 @@ import * as path from "path";
  * 项目扫描 —— `xzh init` 的**确定性**输入。
  *
  * 所有事实都来自文件系统：package.json 的 scripts、锁文件、构建/测试配置文件、
- * 顶层目录结构、既有文档清单。这里**不调用模型**、不做推测 —— 生成规范时
- * 「命令写错」比「没有规范」更糟，因为它会被当成权威约定注入后续对话。
+ * 顶层目录与**逐文件摘要**（文件头注释 / 导出符号 / 同名测试）。这里**不调用模型**、
+ * 不做推测 —— 生成规范时「说明写错」比「没有说明」更糟，因为它会被当成权威约定注入后续对话。
  */
 
 export interface ProjectCommand {
@@ -25,23 +25,27 @@ export interface ProjectDirectory {
   files: number;
   /** 该目录下（递归）子目录数 */
   dirs: number;
-  /**
-   * 该目录**一级**条目名（子目录带尾 `/`，最多 40 个）。
-   *
-   * 用来生成 `docs/modules/<目录>.md` 的文件表：只给「有多少文件」写不出可用的明细文档，
-   * 但递归列全部文件会让超大仓库的文档爆掉 —— 一级条目是够用且可控的粒度。
-   */
-  entries?: string[];
 }
 
-/** `docs/` 下的一个文档分组（根目录或子目录） */
-export interface ProjectDocGroup {
-  /** 相对项目根的目录（`docs`、`docs/guides`） */
-  path: string;
-  /** 目录说明：取该目录 `README.md` 的一级标题；没有则为空 */
-  title?: string;
-  /** 该目录下的文档（相对路径） */
-  files: string[];
+/**
+ * 单个文件的事实摘要 —— `docs/<原路径>.md` 唯一的数据来源。
+ *
+ * 只写**能从文件本身确定的东西**：文件头注释的首行、导出 / 定义符号、同名的测试文件。
+ * 取不到就明确写「待补充」，绝不按目录名推测职责（错误的说明比没有说明更糟）。
+ */
+export interface ProjectFileInfo {
+  /** 相对项目根的路径（`src/init/index.ts`） */
+  rel: string;
+  /** 所在目录（相对项目根；仓库根为空串） */
+  dir: string;
+  /** 文件名 */
+  name: string;
+  /** 一行说明 */
+  summary: string;
+  /** 提取到的导出 / 定义符号（最多 12 个） */
+  symbols: string[];
+  /** 直接对应的测试文件（相对路径，最多 3 个） */
+  tests: string[];
 }
 
 export interface ProjectFacts {
@@ -56,10 +60,12 @@ export interface ProjectFacts {
   commands: ProjectCommand[];
   /** 顶层目录（已排除 node_modules / .git 等） */
   directories: ProjectDirectory[];
-  /** 既有文档（相对路径，含 docs/ 子目录） */
-  docs: string[];
-  /** docs/ 下的分组（根目录 + 一层/两层子目录），供文档索引分组展示 */
-  docGroups: ProjectDocGroup[];
+  /** 需要镜像到 `docs/` 的全部文件（已排除 `docs/`、`AGENTS.md`、依赖与构建产物） */
+  files: ProjectFileInfo[];
+  /** 项目内全部目录（相对路径；含空目录），供目录索引生成 */
+  dirs: string[];
+  /** 命中文件上限时只镜像了前 N 个 */
+  filesTruncated?: boolean;
   /** 探测到的配置文件（相对路径） */
   configs: string[];
   /** 项目根下是否已有 AGENTS.md（大小写不敏感） */
@@ -68,7 +74,7 @@ export interface ProjectFacts {
   hasDocsDir: boolean;
   /** 忽略目录之外的文件总数 */
   fileCount: number;
-  /** package.json 的原始 scripts（写入 docs/COMMANDS.md 供人工核对） */
+  /** package.json 的原始 scripts（写入 `docs/package.json.md` 之外的命令表） */
   rawScripts?: Record<string, string>;
 }
 
@@ -103,19 +109,6 @@ export const IGNORED_DIRS = new Set([
   "tmp",
   "temp",
 ]);
-
-/** 既有可能的文档文件（相对路径，按优先级） */
-const DOC_CANDIDATES = [
-  "README.md",
-  "README.en.md",
-  "CHANGELOG.md",
-  "CONTRIBUTING.md",
-  "SECURITY.md",
-  "AGENTS.md",
-  "docs/ARCHITECTURE.md",
-  "docs/INDEX.md",
-  "docs/README.md",
-];
 
 /** 探测技术栈用的标记文件 */
 const LANGUAGE_MARKERS: Array<{ file: string; label: string }> = [
@@ -388,7 +381,7 @@ function countTree(dir: string, depth = 0): { files: number; dirs: number } {
   for (const entry of entries) {
     if (entry.name.startsWith(".") && entry.name !== ".github") continue;
     if (entry.isDirectory()) {
-      if (IGNORED_DIRS.has(entry.name)) continue;
+      if (isIgnoredDir(entry.name)) continue;
       dirs += 1;
       const child = countTree(path.join(dir, entry.name), depth + 1);
       files += child.files;
@@ -400,23 +393,6 @@ function countTree(dir: string, depth = 0): { files: number; dirs: number } {
   return { files, dirs };
 }
 
-function listEntries(dir: string, limit = 40): string[] {
-  try {
-    return fs
-      .readdirSync(dir, { withFileTypes: true })
-      .filter((entry) => !entry.name.startsWith("."))
-      .filter((entry) => !IGNORED_DIRS.has(entry.name))
-      .sort((a, b) => {
-        if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
-        return a.name.localeCompare(b.name);
-      })
-      .slice(0, limit)
-      .map((entry) => (entry.isDirectory() ? `${entry.name}/` : entry.name));
-  } catch {
-    return [];
-  }
-}
-
 function scanDirectories(root: string): ProjectDirectory[] {
   let entries: fs.Dirent[];
   try {
@@ -426,7 +402,9 @@ function scanDirectories(root: string): ProjectDirectory[] {
   }
   return entries
     .filter((entry) => entry.isDirectory())
-    .filter((entry) => !IGNORED_DIRS.has(entry.name))
+    .filter((entry) => !isIgnoredDir(entry.name))
+    // 隐藏目录（`.officecli` / `.workbuddy` 等）不镜像，也不该出现在「整体架构」表里
+    .filter((entry) => !isHiddenDir(entry.name))
     .map((entry) => {
       const abs = path.join(root, entry.name);
       const counts = countTree(abs);
@@ -434,88 +412,337 @@ function scanDirectories(root: string): ProjectDirectory[] {
         name: entry.name,
         files: counts.files,
         dirs: counts.dirs,
-        entries: listEntries(abs),
       };
     })
     .sort((a, b) => a.name.localeCompare(b.name))
     .slice(0, 20);
 }
 
-/** 文档扫描上限：总量 / 单个分组，避免超大仓库把索引撑爆 */
-const MAX_DOCS = 60;
-const MAX_DOCS_PER_GROUP = 20;
-/** docs/ 下允许的子目录层数（1 = docs/a，2 = docs/a/b） */
-const MAX_DOC_DEPTH = 2;
+/* ------------------------------------------------------------------ */
+/* 目录镜像：每个文件一条事实，供 docs/<原路径>.md 使用                    */
+/* ------------------------------------------------------------------ */
 
-/** 读子目录 README 的一级标题作为目录说明 */
-function readDocTitle(file: string): string | undefined {
-  const text = readUtf8(file, 2_000);
-  if (!text) return undefined;
-  for (const line of text.split("\n")) {
-    const match = /^#\s+(.+)$/.exec(line.trim());
-    if (match) return match[1].trim().slice(0, 60);
+/** 单次镜像的文件上限：超大仓库只覆盖前 N 个，其余在索引里标注 */
+const MAX_MIRROR_FILES = 3000;
+/** 每个文件最多读多少字节来提取摘要（足够覆盖文件头注释） */
+const MAX_FILE_HEAD_BYTES = 16_384;
+
+/**
+ * 不进入镜像的目录：
+ * - `IGNORED_DIRS`（依赖 / 构建产物 / 工具缓存）；
+ * - `docs/` —— 镜像的**输出**，不能自己镜像自己；
+ * - `docs.bak-*` —— `/init` 覆盖前留下的备份，不该再被扫描进来。
+ */
+function isIgnoredDir(name: string): boolean {
+  return IGNORED_DIRS.has(name) || name === "docs" || name.startsWith("docs.bak-");
+}
+
+/** 目录遍历时的忽略判断：隐藏目录一律跳过（`.github` 除外） */
+function isHiddenDir(name: string): boolean {
+  return name.startsWith(".") && name !== ".github";
+}
+
+/** 不镜像的根文件：AGENTS.md 是骨架入口本身，不是被说明的对象 */
+function isMirrorExcludedFile(rel: string): boolean {
+  if (rel.toLowerCase() === "agents.md") return true;
+  // 历史备份（AGENTS.md.bak-xxx / 旧版 --force 产物）不参与镜像
+  if (/\.bak-[^/]+$/.test(rel)) return true;
+  return false;
+}
+
+interface FileHead {
+  text: string;
+  binary: boolean;
+}
+
+/** 只读文件头；二进制（含 NUL 字节）不解析内容 */
+function readHead(abs: string): FileHead | null {
+  try {
+    const fd = fs.openSync(abs, "r");
+    try {
+      const buffer = new Uint8Array(MAX_FILE_HEAD_BYTES);
+      const read = fs.readSync(fd, buffer, 0, MAX_FILE_HEAD_BYTES, 0);
+      const chunk = buffer.subarray(0, read);
+      if (chunk.indexOf(0) >= 0) return { text: "", binary: true };
+      return { text: new TextDecoder().decode(chunk), binary: false };
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** 注释行 → 纯文本（去掉 `//`、`/*`、`*`、`#` 前缀与行尾的注释闭合符） */
+function cleanCommentLine(line: string): string {
+  return line
+    .replace(/^\s*(?:\/\/+|\/\*+|\*+|#+)\s?/, "")
+    .replace(/\*\/\s*$/, "")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s:：-]+/, "")
+    .trim();
+}
+
+/** 取注释正文中的第一行有效文字（跳过空行与 `@param` 之类的标签） */
+function summaryFromBlock(body: string): string | undefined {
+  for (const raw of body.split(/\r?\n/)) {
+    const line = cleanCommentLine(raw);
+    if (!line || line.startsWith("@")) continue;
+    return line.slice(0, 160);
   }
   return undefined;
 }
 
 /**
- * 收集既有文档：项目根候选 + `docs/` 递归（两层子目录）。
+ * 注释块之前只有 shebang / 注释 / import / require 时，视为「文件头注释」。
  *
- * 只认 `.md` / `.mdx`；隐藏目录与忽略目录不进入。分组按「目录」聚合，
- * 供 `docs/INDEX.md` 做分层索引 —— 文档一多，平铺列表就没法看。
+ * 允许 import 是因为本项目的文件普遍写成「先 import，再写文件头说明」；
+ * 但类成员、函数内部的注释不会通过 —— 它们前面有类 / 函数声明，不是文件级说明。
  */
-function scanDocs(root: string): { docs: string[]; groups: ProjectDocGroup[] } {
-  const docs: string[] = [];
-  const groups: ProjectDocGroup[] = [];
-  for (const candidate of DOC_CANDIDATES) {
-    if (exists(root, candidate)) docs.push(candidate);
+function isHeaderPosition(prefix: string): boolean {
+  const cleaned = prefix
+    .replace(/^#![^\n]*\n/, "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*\/\/.*$/gm, "")
+    .replace(/^\s*#.*$/gm, "")
+    .replace(/^\s*import\s+[\s\S]*?from\s*["'][^"']+["'];?/gm, "")
+    .replace(/^\s*import\s*["'][^"']+["'];?/gm, "")
+    .replace(/^\s*export\s+\*\s+from\s*["'][^"']+["'];?/gm, "")
+    .replace(/^\s*(?:const|let|var)\s+.+?=\s*require\([^)]*\);?/gm, "")
+    .replace(/^\s*use\s+[^;]+;/gm, "")
+    .trim();
+  return cleaned.length === 0;
+}
+
+/**
+ * 文档注释摘要（`/** … *\/`）—— **只认文件头**。
+ *
+ * 不能取「第一个文档注释」：那经常是某个字段 / 私有函数的说明（如「最多自动继续多少轮」），
+ * 与文件职责无关，写进镜像页就是错误信息。没有文件头注释时宁可按导出符号归纳，
+ * 也不猜用途。
+ */
+function blockCommentSummary(text: string): string | undefined {
+  const match = /\/\*\*([\s\S]*?)\*\//.exec(text);
+  if (!match) return undefined;
+  if (!isHeaderPosition(text.slice(0, match.index ?? 0))) return undefined;
+
+  // 文件头注释与下面的代码之间有空行；紧跟声明的注释是「那个声明的说明」，不是文件职责
+  const after = text.slice((match.index ?? 0) + match[0].length).split(/\r?\n/);
+  const separated = after.length > 1 && after[0].trim() === "" && after[1].trim() === "";
+  if (!separated) return undefined;
+
+  return summaryFromBlock(match[1]);
+}
+
+/** 文件顶部连续的 `//` / `#` 注释的首行（跳过 shebang） */
+function lineCommentSummary(text: string): string | undefined {
+  const lines = text.split(/\r?\n/);
+  let index = 0;
+  while (index < lines.length && (!lines[index].trim() || lines[index].startsWith("#!"))) index++;
+  const first = lines[index] ?? "";
+  if (!/^\s*(?:\/\/|#)/.test(first)) return undefined;
+  const line = cleanCommentLine(first);
+  return line ? line.slice(0, 160) : undefined;
+}
+
+/** Python 文件顶部的 docstring 首行 */
+function docstringSummary(text: string): string | undefined {
+  const body = text.replace(/^#![^\n]*\n/, "");
+  const match = /^\s*("""|''')([\s\S]*?)\1/.exec(body);
+  if (!match) return undefined;
+  const line = match[2]
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .find(Boolean);
+  return line?.slice(0, 160);
+}
+
+/** Markdown：一级标题 + 第一段正文（跳过代码块、引用与表格） */
+function markdownSummary(text: string): string | undefined {
+  let heading: string | undefined;
+  let paragraph: string | undefined;
+  let inFence = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith("```") || line.startsWith("~~~")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence || !line) continue;
+    if (!heading && /^#{1,6}\s+/.test(line)) {
+      heading = line.replace(/^#{1,6}\s+/, "").trim();
+      continue;
+    }
+    if (
+      !paragraph &&
+      !line.startsWith("#") &&
+      !line.startsWith(">") &&
+      !line.startsWith("|") &&
+      !line.startsWith("![") &&
+      !line.startsWith("<")
+    ) {
+      paragraph = line;
+    }
+  }
+  if (heading && paragraph) return `${heading} — ${paragraph}`.slice(0, 160);
+  return heading?.slice(0, 160) ?? paragraph?.slice(0, 160);
+}
+
+/** 导出 / 定义符号（只取顶层声明，不做类型推断） */
+function extractSymbols(text: string, ext: string): string[] {
+  const found: string[] = [];
+  const push = (name?: string): void => {
+    if (!name || found.includes(name) || found.length >= 12) return;
+    found.push(name);
+  };
+
+  if ([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"].includes(ext)) {
+    for (const match of text.matchAll(
+      /\bexport\s+(?:default\s+)?(?:async\s+)?(?:abstract\s+)?(?:function|class|const|let|var|interface|type|enum)\s+([A-Za-z_$][\w$]*)/g,
+    )) {
+      push(match[1]);
+    }
+    for (const match of text.matchAll(/\bexport\s*\{([^}]+)\}/g)) {
+      for (const part of match[1].split(",")) {
+        const name = part.trim().split(/\s+as\s+/).pop()?.trim();
+        if (name && /^[A-Za-z_$][\w$]*$/.test(name)) push(name);
+      }
+    }
+  } else if (ext === ".py") {
+    for (const match of text.matchAll(/^(?:async\s+)?(?:def|class)\s+([A-Za-z_]\w*)/gm)) {
+      push(match[1]);
+    }
+  } else if (ext === ".go") {
+    for (const match of text.matchAll(/^(?:func|type)\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)/gm)) {
+      push(match[1]);
+    }
+  }
+  return found;
+}
+
+/** 无法从注释得到说明时，按导出符号归纳 */
+function symbolSummary(symbols: string[]): string {
+  if (symbols.length === 0) return "（待补充：该文件的职责）";
+  const shown = symbols.slice(0, 6).map((name) => `\`${name}\``).join("、");
+  return `导出 ${shown}${symbols.length > 6 ? " 等" : ""}`;
+}
+
+/** 同名的测试文件：`test/<base>.test.ts`、`test/<目录>-<base>.test.ts`、`test/<目录>.test.ts` */
+function findTests(root: string, rel: string): string[] {
+  const base = path.posix.basename(rel).replace(/\.[^.]+$/, "");
+  if (!base) return [];
+  const segments = path.posix
+    .dirname(rel)
+    .split("/")
+    .filter((segment) => segment && segment !== "." && segment !== "src");
+  const names: string[] = [];
+  for (const dir of ["test", "tests"]) {
+    const candidates = [
+      `${base}.test.ts`,
+      `${base}.spec.ts`,
+      ...segments.slice().reverse().map((segment) => `${segment}-${base}.test.ts`),
+      ...segments.slice().reverse().map((segment) => `${segment}.test.ts`),
+    ];
+    for (const name of candidates) {
+      const candidate = `${dir}/${name}`;
+      if (!names.includes(candidate) && exists(root, candidate)) names.push(candidate);
+    }
+    if (names.length >= 3) break;
+  }
+  return names.slice(0, 3);
+}
+
+/** 单个文件的确定性摘要 */
+function describeFile(root: string, rel: string): ProjectFileInfo {
+  const name = path.posix.basename(rel);
+  const dir = path.posix.dirname(rel) === "." ? "" : path.posix.dirname(rel);
+  const ext = path.posix.extname(name).toLowerCase();
+  const head = readHead(path.join(root, rel));
+  const text = head?.text ?? "";
+
+  let summary: string;
+  if (!head || head.binary) {
+    summary = "二进制文件（不解析内容）";
+  } else if (ext === ".md" || ext === ".mdx") {
+    summary = markdownSummary(text) ?? "（待补充：这篇文档讲什么）";
+  } else if (ext === ".json") {
+    const preset: Record<string, string> = {
+      "package.json": "npm 包配置：脚本、依赖与包元信息",
+      "package-lock.json": "npm 依赖锁定文件（自动生成，不要手改）",
+      "tsconfig.json": "TypeScript 编译配置",
+    };
+    summary =
+      preset[name] ??
+      (text.trimStart().startsWith("{") ? "JSON 配置 / 数据文件" : "JSON 数据文件");
+  } else {
+    const symbols = extractSymbols(text, ext);
+    summary =
+      blockCommentSummary(text) ??
+      docstringSummary(text) ??
+      lineCommentSummary(text) ??
+      symbolSummary(symbols);
   }
 
-  const walk = (relDir: string, depth: number): void => {
+  return {
+    rel,
+    dir,
+    name,
+    summary,
+    symbols: head && !head.binary ? extractSymbols(text, ext) : [],
+    tests: findTests(root, rel),
+  };
+}
+
+/**
+ * 递归收集要镜像的文件与全部目录。
+ *
+ * 粒度是**每个文件**（`docs/src/init/index.ts.md`），不是每个目录；因此这里必须完整走一遍
+ * 目录树。跳过规则与 `IGNORED_DIRS` 一致，额外排除 `docs/` 本身与隐藏目录。
+ */
+function scanMirror(root: string): {
+  files: ProjectFileInfo[];
+  dirs: string[];
+  truncated: boolean;
+} {
+  const files: ProjectFileInfo[] = [];
+  const dirs: string[] = [];
+  let truncated = false;
+
+  const walk = (relDir: string): void => {
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(path.join(root, relDir), { withFileTypes: true });
+      entries = fs.readdirSync(relDir ? path.join(root, relDir) : root, {
+        withFileTypes: true,
+      });
     } catch {
       return;
     }
 
-    const files: string[] = [];
-    const subdirs: string[] = [];
-    const sorted = entries
-      .filter((entry) => !entry.name.startsWith("."))
-      .sort((a, b) => {
-        if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
-        return a.name.localeCompare(b.name);
-      });
+    const sorted = entries.sort((a, b) => {
+      if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
 
     for (const entry of sorted) {
+      if (truncated) return;
+      const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
-        if (IGNORED_DIRS.has(entry.name)) continue;
-        if (depth < MAX_DOC_DEPTH) subdirs.push(`${relDir}/${entry.name}`);
-        continue;
+        if (isIgnoredDir(entry.name) || isHiddenDir(entry.name)) continue;
+        dirs.push(rel);
+        walk(rel);
+      } else if (entry.isFile()) {
+        if (isMirrorExcludedFile(rel)) continue;
+        if (files.length >= MAX_MIRROR_FILES) {
+          truncated = true;
+          return;
+        }
+        files.push(describeFile(root, rel));
       }
-      if (!entry.isFile() || !/\.(md|mdx)$/i.test(entry.name)) continue;
-      const rel = `${relDir}/${entry.name}`;
-      if (!docs.includes(rel)) {
-        if (docs.length >= MAX_DOCS) continue;
-        docs.push(rel);
-      }
-      files.push(rel);
     }
-
-    if (files.length > 0) {
-      groups.push({
-        path: relDir,
-        title: relDir === "docs" ? undefined : readDocTitle(path.join(root, relDir, "README.md")),
-        files: files.slice(0, MAX_DOCS_PER_GROUP),
-      });
-    }
-
-    for (const subdir of subdirs) walk(subdir, depth + 1);
   };
 
-  walk("docs", 0);
-  return { docs, groups };
+  walk("");
+  return { files, dirs, truncated };
 }
 
 /** 扫描项目，返回生成规范所需的事实 */
@@ -572,7 +799,7 @@ export function scanProject(cwd: string): ProjectFacts {
     if (typeof value === "string") rawScripts[key] = value;
   }
 
-  const scannedDocs = scanDocs(root);
+  const mirror = scanMirror(root);
 
   return {
     root,
@@ -584,8 +811,9 @@ export function scanProject(cwd: string): ProjectFacts {
     testFramework: detectTestFramework(root, pkg),
     commands,
     directories: scanDirectories(root),
-    docs: scannedDocs.docs,
-    docGroups: scannedDocs.groups,
+    files: mirror.files,
+    dirs: mirror.dirs,
+    filesTruncated: mirror.truncated || undefined,
     configs,
     hasAgents,
     hasDocsDir,
