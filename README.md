@@ -1302,8 +1302,9 @@ node bin/xzh.js     # 本地运行
 XZH_RELEASE_DRY_RUN=1 ./release.sh   # 先演练一遍，不做任何写入
 ```
 
-脚本会依次完成：**bump 版本号（含 lock）→ 把变更记录（`docs/changelog.md`）的 `[未发布]` 段收成本次版本
-→ `npm publish` → 等待 registry 同步 → `git add -A` + 提交 + 推送 GitHub → 更新本机全局安装**。
+脚本会依次完成：**bump 版本号（含 lock）→ `npm publish` → 等待 registry 同步 →
+`git add -A` + 提交 + 推送 GitHub → 更新本机全局安装**。
+变更记录不再单独维护文件：历史看 git 提交与 npm 版本页（`docs/` 不随仓库发布）。
 
 之所以需要脚本，是因为这条链路有几个反直觉的地方：`npm publish` 返回成功**不等于**
 registry 已可见（npm 有 staging 阶段，期间 `npm view` / `npm install` 会报 `notarget`），
@@ -1317,6 +1318,26 @@ registry 已可见（npm 有 staging 阶段，期间 `npm view` / `npm install` 
 | `XZH_RELEASE_SKIP_LOCAL=1` | 不更新本机全局安装 |
 | `XZH_RELEASE_WAIT=<秒>` | 等待 registry 同步的上限（默认 300；超时后仍可手工 `npm i -g xuanzhu@<版本>`） |
 | `NO_COLOR=1` | 输出不带颜色（适合日志 / CI） |
+
+## 贡献与安全
+
+- 环境：Node.js ≥ 18；提交前 `npm run typecheck` + `npm run test` 必须全绿。
+- 分层：`src/cli` → `src/core` → `src/llm` / `src/tools` → `src/tui`，**下层不得反向依赖上层**；
+  禁止引入 `vscode` 或任何编辑器专有 API（本项目是纯终端应用）。
+- 新增模型厂商：在 `src/llm/` 实现 `LLMProvider`，并在 `src/llm/index.ts` 的 `PROVIDERS` 注册；
+  新增工具：在 `src/tools/` 实现 `ToolDefinition` 并加入 `TOOLS` 数组。
+  破坏性工具必须设置 `requiresConfirmation: true` 与 `danger: true`。
+- 交易相关（A 股 / BTC）改动必须走既有代码闸门，**不得新增绕过 `continuousSession()` /
+  三周期方向闸门 / 硬性风控的成交路径**。
+- 提交信息用简明的祈使句（如 `add glob tool`、`fix tui cursor position`），一个提交聚焦一件事。
+
+**安全**：请不要通过公开 issue 报告漏洞，改用私下渠道联系维护者，并提供复现步骤与影响说明。
+凭据存放：全局配置 `~/.xzh/config/config.json`（权限 `600`）；交易所 Secret / 第三方密钥走
+`~/.xzh/vault`（AES-256-GCM，`0600`），**不写进配置文件**；`xzh config` 展示时对 Key 脱敏。
+玄猪不采集遥测、不上传代码或对话，请求只发往你配置的模型服务商。
+
+**行为准则**：遵循 [Contributor Covenant v2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/)
+的核心约定 —— 对事不对人、包容不同经验水平的贡献者；不接受人身攻击、骚扰与公开他人隐私。
 
 ## 致谢
 
