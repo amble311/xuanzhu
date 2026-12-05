@@ -37,6 +37,9 @@ AGENTS.md
 # docs/ 整体是本地资产：`changelog.md` / `contributing.md` 也不再入库
 # （变更历史看 git 提交，贡献与安全说明见 README）。
 docs/*
+# `xzh init` 整体替换前的备份：同样是本地资产，别被 release.sh 的 `git add -A` 带上
+docs.bak-*/
+AGENTS.md.bak-*
 
 # ── 根目录的 MEMORY.md（本地资产，不入库）──────────────────
 # 本项目的记忆在 .xuanzhu/ 下（已忽略）。根目录若出现 MEMORY.md，多半是从别的项目

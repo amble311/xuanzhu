@@ -292,12 +292,12 @@ export function startWeixinChannel(options: WeixinChannelOptions): WeixinChannel
     log(
       `微信回复 ${peer.slice(-6)}：${reply.length} 字，用时 ${Math.round((Date.now() - startedAt) / 1000)}s`,
     );
-    try {
-      // 统一出口：排队发送（回复优先级最高，通常立即发出）
-      await options.deliver(peer, reply);
-    } catch (err) {
+    // 统一出口：**入队即返回**，不在这里等送达。
+    // 等送达会把长轮询循环按「最多 60 秒 / 条」拖住：后面的消息连回复都还没开始生成，
+    // 用户看到的就是回复越积越多。持久化与重试都由出站队列负责。
+    void options.deliver(peer, reply).catch((err) => {
       log(`微信：回复投递失败：${err instanceof Error ? err.message : String(err)}`);
-    }
+    });
   };
 
   const loop = async (): Promise<void> => {

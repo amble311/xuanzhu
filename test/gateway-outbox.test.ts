@@ -180,6 +180,58 @@ describe("微信出站漏斗", () => {
     expect(readOutbox(home)).toHaveLength(0);
   });
 
+  it("巡检被拒收不拖住回复：两类消息各自退避", async () => {
+    const home = fs.mkdtempSync(path.join(root, "split-gate-"));
+    const sent: string[] = [];
+    const queue = startOutbox({
+      gatewayHome: home,
+      capabilities: caps,
+      send: async (_peer, text) => {
+        if (text.includes("[巡检]")) return REFUSED;
+        sent.push(text);
+        return true;
+      },
+      intervalMs: 10,
+    });
+    queue.enqueue({ text: "[巡检]\n601398 工商银行 持有", kind: "inspect", peer: PEER });
+    await waitFor(
+      () => Date.parse(readOutboxState(home).peers[PEER]?.nextProbeAt ?? "") > Date.now(),
+    );
+
+    // 巡检进入 10 分钟探测退避后，用户刚问的回复仍应立即发出
+    queue.enqueue({ text: "回复：在", kind: "reply", peer: PEER });
+    await waitFor(() => sent.includes("回复：在"));
+    queue.stop();
+    expect(sent).toEqual(["回复：在"]);
+    // 巡检那一条仍在队列里等下一次探测
+    expect(readOutbox(home).some((item) => item.kind === "inspect")).toBe(true);
+  });
+
+  it("回复被拒收：15 秒级退避，而不是巡检的 10 分钟", async () => {
+    const home = fs.mkdtempSync(path.join(root, "reply-throttle-"));
+    const before = Date.now();
+    const queue = startOutbox({
+      gatewayHome: home,
+      capabilities: caps,
+      send: async () => REFUSED,
+      intervalMs: 10,
+    });
+    queue.enqueue({ text: "回复失败", kind: "reply", peer: PEER });
+    await sleep(80);
+    queue.stop();
+
+    const state = readOutboxState(home);
+    expect(state.items).toHaveLength(1);
+    // 回复自己的重试闸门：15 秒起步、上限 2 分钟
+    const retry = Date.parse(state.peers[PEER].nextRetryAt ?? "") - before;
+    expect(retry).toBeGreaterThanOrEqual(10_000);
+    expect(retry).toBeLessThanOrEqual(2 * 60_000 + 5_000);
+    // 巡检的 10 分钟探测节奏仍然保留（作为「通道是否失效」的判断依据）
+    expect(Date.parse(state.peers[PEER].nextProbeAt ?? "") - before).toBeGreaterThanOrEqual(
+      9 * 60_000,
+    );
+  });
+
   it("窗口关闭时巡检结论也照常入队（不再降级成 /digest），恢复后自动补发", async () => {
     const home = fs.mkdtempSync(path.join(root, "window-closed-"));
     const digested: Array<{ kind: string; text: string; reason: string }> = [];

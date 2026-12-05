@@ -17,11 +17,15 @@ import { chunkText, type ChannelCapabilities } from "./channels";
  * ```
  *
  * 三条不变量：
- * 1. **按对端记录状态**：`lastInboundAt`（窗口）、`rejectStreak` / `nextProbeAt`（配额）；
+ * 1. **按对端记录状态**：`lastInboundAt`（窗口）、`rejectStreak`（配额）；
  *    能否发送由状态**算出来**，而不是撞出来。
- * 2. **可暂停、可恢复、可放弃**：`inspect` 在窗口关闭时不是「排队硬撞」，而是转进
- *    摘要箱（`digest.ts`），下次对话或 `/digest` 拉取；`trade` 必达但也要遵守探测节奏。
+ * 2. **退避分两类**：`inspect` / `notice` 用 `nextProbeAt`（10/20/30 分钟探测）；
+ *    `reply` / `trade` 用 `nextRetryAt`（15 秒–2 分钟）—— 一条巡检被拒收不能把用户
+ *    正在等的回复也拖住 10 分钟（2026-12-05 修）。
  * 3. **断点续发**：正文被切块时记 `sent`，重试从下一块继续，不会把已送达的气泡重发。
+ *
+ * 另外有一个 30 秒的**积压看护**：队列堆起来时把「多少条、多少是必达类、最早等了多久、
+ * 是否在退避」写进日志；每次底层 send 还有 75 秒硬上限，避免一次卡死占住整条队列。
  */
 
 export type OutboundKind = "reply" | "trade" | "inspect" | "notice";
@@ -66,8 +70,20 @@ export interface PeerState {
   lastDeliveredAt?: string;
   /** 连续被服务端拒收（`ret=-2`）的次数 */
   rejectStreak: number;
-  /** 下一次允许探测的时间（退避期间所有消息都等它） */
+  /**
+   * 巡检类（`inspect` / `notice`）下一次允许探测的时间。
+   *
+   * 这类内容是「可延迟」的：被拒收后 10/20/30 分钟再试，避免刷额度。
+   */
   nextProbeAt?: string;
+  /**
+   * 必达类（`reply` / `trade`）下一次允许重试的时间。
+   *
+   * 以前和 `nextProbeAt` 共用一把闸门 —— 一条巡检推送被拒收，用户刚问的回复
+   * 也要跟着等 10 分钟，表现就是「回复越积越多、过一会儿才一次性涌出来」。
+   * 现在两类各自退避：回复 / 成交 15 秒起步、最长 2 分钟。
+   */
+  nextRetryAt?: string;
   lastError?: string;
 }
 
@@ -99,6 +115,20 @@ const TRANSIENT_MAX_MS = 5 * 60_000;
 /** 服务端拒收：10 分钟起步，最长 30 分钟一次（探测节奏） */
 const THROTTLE_MIN_MS = 10 * 60_000;
 const THROTTLE_MAX_MS = 30 * 60_000;
+/**
+ * 必达类（回复 / 成交）的退避：**明显短于巡检**。
+ *
+ * 用户问完话就在等回复，把它和巡检放在同一个 10/20/30 分钟的探测节奏里，
+ * 表现就是「回复压在队列里，直到用户再发一条消息才突然全部到达」。
+ */
+const URGENT_RETRY_MIN_MS = 15_000;
+const URGENT_RETRY_MAX_MS = 2 * 60_000;
+/** 单次底层发送的硬上限：客户端本身 15s 超时，这里只兜「逻辑层卡死」 */
+const SEND_TIMEOUT_MS = 75_000;
+/** 积压看护：队列最早一条超过这么久就记一行日志（同类日志至少间隔同样时间） */
+const BACKLOG_WARN_MS = 5 * 60_000;
+/** 看护定时器间隔 */
+const WATCHDOG_INTERVAL_MS = 30_000;
 /**
  * 拒收多少次算「通道失效」。
  *
@@ -163,7 +193,21 @@ function writeOutbox(gatewayHome: string, state: OutboxFile): void {
   fs.renameSync(tmp, file);
 }
 
-function backoffMs(attempts: number, refused: boolean): number {
+/** 必达类：回复与成交。它们不该跟巡检一起等 10 分钟的探测节奏 */
+function isUrgent(kind: OutboundKind): boolean {
+  return kind === "reply" || kind === "trade";
+}
+
+function backoffMs(attempts: number, refused: boolean, kind: OutboundKind): number {
+  if (isUrgent(kind)) {
+    if (refused) {
+      return Math.min(
+        URGENT_RETRY_MAX_MS,
+        URGENT_RETRY_MIN_MS * 2 ** Math.min(attempts - 1, 3),
+      );
+    }
+    return Math.min(60_000, 3_000 * 2 ** Math.min(attempts, 4));
+  }
   if (refused) {
     return Math.min(THROTTLE_MAX_MS, THROTTLE_MIN_MS * 2 ** Math.min(attempts - 1, 2));
   }
@@ -205,13 +249,20 @@ export function windowOpen(
   return Number.isFinite(at) && now - at <= capabilities.pushWindowMs;
 }
 
-/** 这个对端当前是否被配额退避挡住 */
+/**
+ * 这个对端当前的某类消息是否被退避挡住。
+ *
+ * 必达类看 `nextRetryAt`（短退避），巡检类看 `nextProbeAt`（10/20/30 分钟）。
+ * 两类分开之后，一条巡检被拒收不会再拖住用户正在等的回复。
+ */
 export function probeBlockedAt(
   peer: string | undefined,
   peers: Record<string, PeerState>,
   now = Date.now(),
+  kind: OutboundKind = "inspect",
 ): number | null {
-  const at = Date.parse(peers[peer ?? ""]?.nextProbeAt ?? "");
+  const state = peers[peer ?? ""];
+  const at = Date.parse((isUrgent(kind) ? state?.nextRetryAt : state?.nextProbeAt) ?? "");
   return Number.isFinite(at) && at > now ? at : null;
 }
 
@@ -290,8 +341,8 @@ export function startOutbox(options: {
     blockedReported = blocked;
     options.onBlocked?.(
       blocked
-        ? `微信推送通道被拒收（iLink ret=-2）：正在按 10/20/30 分钟节奏探测，` +
-            `期间巡检结论转入摘要（/digest 查看）。给 bot 发一条消息可立即恢复。`
+        ? `微信推送通道被拒收（iLink ret=-2）：巡检类按 10/20/30 分钟探测，` +
+            `回复与成交按 15 秒–2 分钟重试；给 bot 发一条消息可立即全部恢复。`
         : null,
     );
   };
@@ -335,6 +386,7 @@ export function startOutbox(options: {
           last.text = merged;
           persist();
           options.log?.(`出站队列合并同类消息（${merged.length} 字）`);
+          void tick();
           return last.id;
         }
       }
@@ -362,6 +414,8 @@ export function startOutbox(options: {
       options.log?.(`出站队列超限，最老 ${overflow.length} 条转入摘要箱`);
     }
     persist();
+    // 刚入队就探一次：回复不该多等一个 tick（3 秒）
+    void tick();
     return message.id;
   };
 
@@ -370,17 +424,27 @@ export function startOutbox(options: {
     refused: boolean,
     error: string,
     attempts: number,
+    kind: OutboundKind,
   ): void => {
     const key = peer ?? "";
     const current = peers[key] ?? { rejectStreak: 0 };
     if (refused) {
       current.rejectStreak += 1;
+      // 巡检类的探测节奏（10/20/30 分钟）始终记录：它是「通道是否真的被限频」的依据
       current.nextProbeAt = new Date(
-        now() + backoffMs(current.rejectStreak, true),
+        now() + backoffMs(current.rejectStreak, true, "inspect"),
       ).toISOString();
+      // 必达类单独用短退避，避免被巡检的探测节奏拖住
+      if (isUrgent(kind)) {
+        current.nextRetryAt = new Date(
+          now() + backoffMs(attempts, true, kind),
+        ).toISOString();
+      }
     } else {
-      // 网络抖动不算「拒收」：不动窗口判定，但同样退避
-      current.nextProbeAt = new Date(now() + backoffMs(attempts, false)).toISOString();
+      // 网络抖动不算「拒收」：不动窗口判定，但同类消息仍要退避
+      const at = new Date(now() + backoffMs(attempts, false, kind)).toISOString();
+      if (isUrgent(kind)) current.nextRetryAt = at;
+      else current.nextProbeAt = at;
     }
     current.lastError = error;
     peers[key] = current;
@@ -413,7 +477,8 @@ export function startOutbox(options: {
 
       for (const message of order) {
         if (Date.parse(message.nextAt) > at) continue;
-        const probeAt = probeBlockedAt(message.peer, peers, at);
+        // 必达类看短退避，巡检类看 10/20/30 分钟的探测节奏
+        const probeAt = probeBlockedAt(message.peer, peers, at, message.kind);
         if (probeAt !== null) continue;
 
         const chunks = chunkText(message.text, caps.maxLen);
@@ -421,7 +486,11 @@ export function startOutbox(options: {
         for (let index = message.sent; index < chunks.length; index += 1) {
           let raw: OutboxSendResult;
           try {
-            raw = await options.send(message.peer, chunks[index]);
+            // 底层客户端有 15s 超时；这里再兜一层「逻辑层卡死」，避免一次 send 永久占住队列
+            raw = await withTimeout(
+              options.send(message.peer, chunks[index]),
+              SEND_TIMEOUT_MS,
+            );
           } catch (err) {
             raw = { ok: false, error: err instanceof Error ? err.message : String(err) };
           }
@@ -433,9 +502,15 @@ export function startOutbox(options: {
             const error = detail.error ?? "发送失败";
             message.attempts += 1;
             message.nextAt = new Date(
-              now() + backoffMs(message.attempts, refused),
+              now() + backoffMs(message.attempts, refused, message.kind),
             ).toISOString();
-            markPeerError(message.peer, refused, error, message.attempts);
+            markPeerError(
+              message.peer,
+              refused,
+              error,
+              message.attempts,
+              message.kind,
+            );
             options.log?.(
               `出站消息未送达（第 ${message.attempts} 次尝试，${message.kind}，` +
                 `${message.text.length} 字${refused ? "，服务端拒收 ret=-2" : ""}）：${error}`,
@@ -453,7 +528,8 @@ export function startOutbox(options: {
             await sleep(caps.chunkDelayMs);
           }
         }
-        if (failed) return;
+        // 一条失败只影响它自己的对端（闸门已按类设置），不中断本轮其它对端
+        if (failed) continue;
 
         if (message.sent >= chunks.length) {
           items = items.filter((item) => item.id !== message.id);
@@ -464,6 +540,7 @@ export function startOutbox(options: {
           if (peer) {
             peer.rejectStreak = 0;
             peer.nextProbeAt = undefined;
+            peer.nextRetryAt = undefined;
             peer.lastDeliveredAt = counters.lastDeliveredAt;
           }
           persist();
@@ -484,6 +561,42 @@ export function startOutbox(options: {
 
   const timer = setInterval(() => void tick(), options.intervalMs ?? 3_000);
   timer.unref?.();
+
+  /**
+   * 积压看护（30 秒一次）。
+   *
+   * 它不改发送节奏（节奏由上面的闸门决定），只负责在「队列堆起来」时把原因写清楚：
+   * 多少条、其中多少是用户在等的回复、最早等了多久、是不是对端在退避。
+   * 排查「微信没收到」时不必再去猜是没 tick 还是被拒收。
+   */
+  let lastBacklogWarnAt = 0;
+  const watchdog = setInterval(() => {
+    if (items.length === 0) return;
+    const at = now();
+    const oldest = items
+      .map((item) => Date.parse(item.createdAt))
+      .filter((value) => Number.isFinite(value))
+      .sort((a, b) => a - b)[0];
+    if (!Number.isFinite(oldest) || at - oldest < BACKLOG_WARN_MS) return;
+    if (at - lastBacklogWarnAt < BACKLOG_WARN_MS) return;
+    lastBacklogWarnAt = at;
+
+    const urgent = items.filter((item) => isUrgent(item.kind)).length;
+    const blocked = Object.values(peers).some(
+      (peer) => peer.rejectStreak >= BLOCK_AFTER_REFUSALS,
+    );
+    options.log?.(
+      `出站队列积压 ${items.length} 条（必达类 ${urgent} 条，最早 ${Math.max(
+        1,
+        Math.round((at - oldest) / 60_000),
+      )} 分钟前）` +
+        (blocked
+          ? "；对端被拒收后退避中，给 bot 发一条消息可立即补发"
+          : "；仍在按节奏重试"),
+    );
+  }, WATCHDOG_INTERVAL_MS);
+  watchdog.unref?.();
+
   void tick();
 
   return {
@@ -507,6 +620,7 @@ export function startOutbox(options: {
       current.lastInboundAt = at;
       current.rejectStreak = 0;
       current.nextProbeAt = undefined;
+      current.nextRetryAt = undefined;
       peers[peer] = current;
       // 窗口刚打开：把该对端的积压拨到「现在」，按优先级逐条补发
       items = items.map((item) =>
@@ -539,6 +653,7 @@ export function startOutbox(options: {
     stop: () => {
       stopped = true;
       clearInterval(timer);
+      clearInterval(watchdog);
     },
   };
 }
@@ -547,5 +662,25 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
     timer.unref?.();
+  });
+}
+
+/** 给底层 send 加硬上限：超时按发送失败处理，避免一次调用永久占住 `sending` */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`发送超时（${Math.round(ms / 1000)}s 未返回）`));
+    }, ms);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
   });
 }

@@ -215,7 +215,8 @@ export function collectDoctor(home = gatewayHome()): DoctorReport {
   } else if (blockedPeers.length > 0) {
     verdict =
       "推送通道被 iLink 拒收（ret=-2）—— 在微信里给 bot 发任意消息即可恢复，" +
-      "期间消息全部排队，按 10/20/30 分钟探测重试；你发一条消息即立即补发。";
+      "期间消息全部排队：巡检类按 10/20/30 分钟探测，回复与成交按 15 秒–2 分钟重试；" +
+      "你发一条消息即立即全部补发。";
     ok = false;
   } else if (depth > 0 && oldest !== null && oldest > 10 * MINUTE) {
     verdict = `出站队列堵住了 ${depth} 条（最早 ${humanAge(oldest)}）—— 看「最近发送错误」。`;
